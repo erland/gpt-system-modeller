@@ -10,6 +10,7 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
+from collections.abc import Iterator
 # Support CLI execution and direct importlib loading used by regression tests.
 import importlib.util as _skill_importlib
 _skill_module_path = Path(__file__).resolve().parent / "lib" / "canonical_skill_sources.py"
@@ -227,7 +228,9 @@ def build_chat(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
     out = build_root / "chat"
     ensure_clean_dir(out)
 
-    bundle_distribution_engine(root, out)
+    # Only assistants that explicitly need the offline project generator include it.
+    if cfg.get("runtime", {}).get("chat_zip", {}).get("bundle_distribution_engine", False):
+        bundle_distribution_engine(root, out)
     assistant = out / "assistant"
     policies = assistant / "policies"
     policies.mkdir(parents=True)
@@ -261,7 +264,6 @@ def build_chat(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
         if path.exists():
             copy_tree_filtered(path, out / key)
 
-    # Preserve the 1.5 Chat runtime's data, reference docs and helper modules.
     # Existing modelling scripts resolve metamodel/ relative to the runtime.
     for directory in ("metamodel", "examples"):
         copy_tree_filtered(root / directory, out / directory)
@@ -645,18 +647,9 @@ def build_claude_skills(root: Path, cfg: dict, build_root: Path, version: str) -
     """Build a Claude Skills distribution with the canonical portable resources."""
     out = build_root / "claude-skills"
     ensure_clean_dir(out)
-    canonical_instruction = projected_instruction(root, cfg, canonical_skill_definitions(cfg))
-    validate_skill_dependencies(canonical_skill_definitions(cfg))
+    projected_instruction(root, cfg, canonical_skill_definitions(cfg))
     built_skills = []
-    for skill in canonical_skill_definitions(cfg):
-        skill_id = skill["id"]
-        skill_dir = out / "skills" / skill_id
-        resources = resolve_plugin_skill_resources(root, cfg, skill)
-        _copy_skill_resources(root, skill_dir, resources)
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            _system_modeller_runtime_resources(root, skill_dir)
-        if resources.get("scripts") and (root / "scripts" / "lib").exists():
-            copy_tree_filtered(root / "scripts" / "lib", skill_dir / "scripts" / "lib")
+    for skill_id, skill_dir, body in prepare_skill_packages(root, cfg, out / "skills", version=version):
         if cfg.get("project", {}).get("id") == "gpt-byggaren" and skill_id == "distribution-and-parity":
             from package_distribution_engine import package as package_engine
             staging = build_root / "claude-skills-engine"
@@ -673,29 +666,13 @@ def build_claude_skills(root: Path, cfg: dict, build_root: Path, version: str) -
             if skill_id == "distribution-and-parity":
                 copy_file(root / "scripts" / "selftest_distribution_engine.py",
                           skill_dir / "scripts" / "selftest_distribution_engine.py")
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            skill_markdown_routing = system_modeller_skill_tool_routing(cfg, skill, resources["scripts"])
-        else:
-            skill_markdown_routing = ""
-        compiled = dict(skill)
-        compiled.update(resources)
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / "SKILL.md").write_text(
-            compile_skill_markdown(
-                compiled,
-                tool_routing=skill_markdown_routing,
-                canonical_instruction=skill_instruction(root, cfg, canonical_skill_definitions(cfg), skill),
-                include_canonical_behavior=True,
-                runtime_requirements=plugin_script_runtime_requirements(cfg, resources["scripts"]),
-            ),
-            encoding="utf-8",
-        )
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
         built_skills.append(skill_id)
     (out / "README.md").write_text(
         "# Claude Skills – " + cfg["project"]["name"] + "\n\n"
         "Install the individual folders under skills/ as Claude Skills. "
         "Scripts require a compatible execution environment; packaging alone "
-        "does not verify host execution.\\n",
+        "does not verify host execution.\n",
         encoding="utf-8",
     )
     (out / "VERSION").write_text(version + "\n", encoding="utf-8")
@@ -735,9 +712,17 @@ def canonical_skill_definitions(cfg: dict) -> list[dict]:
     }]
 
 
+def validate_skill_id(skill_id: str) -> None:
+    import re
+    if not isinstance(skill_id, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill_id) or len(skill_id) > 64:
+        raise ValueError(f"Invalid Agent Skill ID: {skill_id!r}")
+
+
 def validate_skill_dependencies(definitions: list[dict]) -> None:
     """Fail closed on unknown, self-referential or cyclic Skill handoffs."""
     ids = [item["id"] for item in definitions]
+    for skill_id in ids:
+        validate_skill_id(skill_id)
     if len(ids) != len(set(ids)):
         raise ValueError("Duplicate canonical Skill IDs")
     graph = {}
@@ -765,11 +750,10 @@ def validate_skill_dependencies(definitions: list[dict]) -> None:
         visit(skill_id)
 
 
-def plugin_manifest(cfg: dict, version: str) -> dict:
-    """Build deterministic Plugin v1 metadata from canonical project data only."""
+def plugin_metadata(cfg: dict, version: str) -> dict:
+    """Build common plugin metadata from canonical project data only."""
     project = cfg.get("project") or {}
     manifest = {
-        "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
         "name": str(project.get("id") or "").strip(),
         "version": str(version).strip(),
         "description": str(project.get("description") or "").strip(),
@@ -797,6 +781,23 @@ def plugin_manifest(cfg: dict, version: str) -> dict:
     if missing:
         raise SystemExit("Plugin manifest requires canonical metadata: " + ", ".join(missing))
 
+    return manifest
+
+
+def plugin_manifest(cfg: dict, version: str) -> dict:
+    """OpenAI Plugin v1 metadata, preserving its platform-specific schema."""
+    return {
+        "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        **plugin_metadata(cfg, version),
+    }
+
+
+def claude_plugin_manifest(cfg: dict, version: str) -> dict:
+    """Claude uses its own manifest format, with Skills at the package root."""
+    import re
+    manifest = plugin_metadata(cfg, version)
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", manifest["name"]):
+        raise ValueError(f"Invalid Claude Plugin name: {manifest['name']!r}")
     return manifest
 
 
@@ -908,65 +909,6 @@ def plugin_script_runtime_requirements(cfg: dict, scripts: list[str] | None = No
     }
 
 
-def system_modeller_skill_tool_routing(cfg: dict, skill: dict, scripts: list[str]) -> str:
-    """Explicitly resolve legacy core tool references for independently installed Skills."""
-    if cfg.get("project", {}).get("id") != "system-modeller":
-        return ""
-    import re
-
-    declared = {
-        Path(tool["script"]).name
-        for tool in normalize_tool_contract(cfg).get("tools", [])
-        if tool.get("type") == "script" and tool.get("script")
-    }
-    selected = {Path(path).name for path in scripts}
-    if not selected <= declared:
-        raise ValueError(f"Unknown runtime script in {skill['id']}: {selected - declared}")
-    owners = {
-        Path(ref).name: other["id"]
-        for other in canonical_skill_definitions(cfg)
-        for ref in other.get("scripts", []) or []
-        if Path(ref).name not in selected and Path(ref).name != "validate.py"
-    }
-    lines = [
-        "## Installed tool availability (authoritative)",
-        "",
-        "The canonical core below describes the complete end-to-end workflow, not a list "
-        "of scripts installed with this individual Skill. Only the scripts listed in "
-        "this Skill's Scripts section are local executable resources. Never attempt "
-        "to execute a missing local script or claim it ran.",
-        "",
-        "Resolve canonical `scripts/*.py` examples as follows:",
-        "",
-    ]
-    for name in sorted(declared):
-        if name in selected:
-            lines.append(f"- `scripts/{name}`: available locally in this Skill.")
-        else:
-            other_owners = [
-                item["id"] for item in canonical_skill_definitions(cfg)
-                if any(Path(ref).name == name for ref in item.get("scripts", []) or [])
-            ]
-            message = (
-                "Use an installed Skill providing it (" + ", ".join(f"`{item}`" for item in other_owners)
-                + "), or another verified compatible runtime tool."
-                if other_owners else
-                "Use another verified compatible runtime tool if available."
-            )
-            lines.append(
-                f"- `scripts/{name}`: NOT installed in this Skill. {message} "
-                "Otherwise follow the canonical safe fallback rules; never bypass required validation."
-            )
-    lines.extend([
-        "",
-        "Before any canonical model mutation, reliable validation is mandatory. "
-        "If the required operation cannot be carried out with installed scripts, "
-        "an activated dependency or a verified equivalent, stop and explain the blocker.",
-        "",
-    ])
-    return "\n".join(lines)
-
-
 def compile_skill_markdown(
     skill: dict,
     *,
@@ -974,25 +916,26 @@ def compile_skill_markdown(
     canonical_instruction: str | None = None,
     include_canonical_behavior: bool = False,
     runtime_requirements: dict | None = None,
-    tool_routing: str = "",
+    frontmatter_metadata: dict[str, str] | None = None,
 ) -> str:
     """Compile one canonical skill definition into deterministic SKILL.md text."""
     # Agent Skills frontmatter name is the directory/technical identifier,
     # not the human-readable display name.
-    import re
     skill_id = skill["id"]
-    if not isinstance(skill_id, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill_id) or len(skill_id) > 64:
-        raise ValueError(f"Invalid Agent Skill ID: {skill_id!r}")
-    frontmatter = [
-        "---",
-        f"name: {skill_id}",
-        f"description: {skill['description']}",
-    ]
-    if compatibility:
-        frontmatter.append(f"compatibility: {compatibility}")
+    validate_skill_id(skill_id)
+    if frontmatter_metadata is None:
+        # Keep the existing portable Skill serialization stable.
+        frontmatter = ["---", f"name: {skill_id}", f"description: {skill['description']}"]
+        if compatibility:
+            frontmatter.append(f"compatibility: {compatibility}")
+        frontmatter.extend(["metadata:", "  source: generated-from-canonical-project"])
+    else:
+        data = {"name": skill_id, "description": skill["description"]}
+        if compatibility:
+            data["compatibility"] = compatibility
+        data["metadata"] = {"source": "generated-from-canonical-project", **frontmatter_metadata}
+        frontmatter = ["---", *yaml.safe_dump(data, allow_unicode=True, sort_keys=False).rstrip().splitlines()]
     frontmatter.extend([
-        "metadata:",
-        "  source: generated-from-canonical-project",
         "---",
         "",
         "## Purpose",
@@ -1002,8 +945,6 @@ def compile_skill_markdown(
     ])
 
     body = frontmatter
-    if tool_routing:
-        body.extend([tool_routing.strip(), ""])
 
     if (skill.get("_inferred_default") or include_canonical_behavior) and canonical_instruction:
         body.extend([
@@ -1073,43 +1014,23 @@ def compile_skill_markdown(
     return "\n".join(body).rstrip() + "\n"
 
 
-def build_opencode_skills(root: Path, cfg: dict, out: Path) -> list[str]:
-    """Generate OpenCode skills from the canonical skill contract."""
+def build_opencode_skills(root: Path, cfg: dict, out: Path, version: str) -> list[str]:
+    """Project canonical modular skills into OpenCode, unless explicitly disabled.
+
+    The modern canonical skills contract is the source of truth. Legacy
+    nonmodular projects retain the opt-in OpenCode skill behavior.
+    """
     runtime_cfg = cfg["runtime"]["opencode"]
-    skills_cfg = runtime_cfg.get("skills", {})
-    if not skills_cfg.get("enabled"):
+    skills_cfg = runtime_cfg.get("skills") or {}
+    if not skills_cfg.get("enabled", is_modular(cfg)):
         return []
 
     skill_root = out / skills_cfg.get("directory", ".opencode/skills")
-    canonical_instruction = projected_instruction(root, cfg, canonical_skill_definitions(cfg))
-    validate_skill_dependencies(canonical_skill_definitions(cfg))
     built: list[str] = []
-
-    for skill in canonical_skill_definitions(cfg):
-        skill_id = skill["id"]
-        skill_dir = skill_root / skill_id
-
-        for ref_key, target_name in (
-            ("references", "references"),
-            ("assets", "assets"),
-            ("scripts", "scripts"),
-        ):
-            for ref in skill.get(ref_key, []) or []:
-                src = root / ref
-                if not src.exists():
-                    raise SystemExit(f"Canonical skill {ref_key[:-1]} missing: {ref}")
-                if ref_key == "assets" and src.is_dir():
-                    copy_tree_filtered(src, skill_dir / target_name / src.name)
-                else:
-                    copy_file(src, skill_dir / target_name / src.name)
-
-        body = compile_skill_markdown(
-            skill,
-            compatibility="opencode",
-            canonical_instruction=skill_instruction(root, cfg, canonical_skill_definitions(cfg), skill),
-            include_canonical_behavior=is_modular(cfg),
-        )
-        skill_dir.mkdir(parents=True, exist_ok=True)
+    for skill_id, skill_dir, body in prepare_skill_packages(
+        root, cfg, skill_root, compatibility="opencode", runtime="opencode", version=version,
+        include_canonical_behavior=is_modular(cfg),
+    ):
         (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
         built.append(skill_id)
 
@@ -1120,6 +1041,13 @@ def claude_skills_runtime_contract(cfg: dict, built_skills: list[str] | None = N
     """Claude Skills contract: portable resources, host-dependent execution."""
     snapshot = plugin_runtime_contract(cfg, built_skills)
     snapshot["runtime_id"] = "claude_skills"
+    adapter = snapshot["adapter"]
+    adapter["mode"] = "claude_skills"
+    adapter["parity_notes"] = dict(adapter["parity_notes"])
+    adapter["parity_notes"]["artifact"] = "Claude Skills package is generated as a portable runtime distribution."
+    adapter["parity_notes"]["workspace_state"] = "Persistent workspace/state depends on the Claude host runtime and is not created by portable Skills."
+    adapter["parity_notes"]["tool"] = "Canonical scripts are packaged as Claude Skill resources and require compatible host code execution."
+    adapter["parity_notes"]["capability"] = "External execution capabilities depend on the Claude host runtime."
     return snapshot
 
 
@@ -1158,7 +1086,30 @@ def plugin_runtime_contract(cfg: dict, built_skills: list[str] | None = None) ->
     }
 
 
-def _copy_skill_resources(root: Path, skill_dir: Path, resources: dict[str, list[str]]) -> None:
+def claude_plugin_runtime_contract(cfg: dict, built_skills: list[str] | None = None) -> dict:
+    """Skills-first Claude Plugin; execution remains conditional on its host."""
+    snapshot = claude_skills_runtime_contract(cfg, built_skills)
+    snapshot["runtime_id"] = "claude_plugin"
+    adapter = snapshot["adapter"]
+    adapter.update({
+        "mode": "claude_plugin",
+        "manifest": ".claude-plugin/plugin.json",
+        "agents_generated": False,
+        "marketplace_generated": False,
+    })
+    adapter["parity_notes"].update({
+        "artifact": "Personal Claude Plugin ZIP, without a marketplace.",
+        "workspace_state": "Use a separate writable project workspace; never write into the installed plugin cache.",
+        "tool": "Run packaged scripts when available with compatible host permissions and dependencies; otherwise use the declared fallback.",
+        "capability": "Chat, Cowork and Claude Code differ in execution and workspace access; host execution is not proven by packaging.",
+    })
+    return snapshot
+
+
+def _copy_skill_resources(
+    root: Path, skill_dir: Path, resources: dict[str, list[str]], *,
+    include_all_shared_helpers: bool = False,
+) -> None:
     """Copy resolved skill resources, including shared runtime script dependencies."""
     for key in ("references", "assets", "scripts"):
         seen_names: set[str] = set()
@@ -1197,7 +1148,7 @@ def _copy_skill_resources(root: Path, skill_dir: Path, resources: dict[str, list
                         if helper.is_file() and helper not in required:
                             required.add(helper)
                             pending.append(helper)
-        if root.name == "gpt-byggaren":
+        if include_all_shared_helpers:
             copy_tree_filtered(shared_lib, skill_dir / "scripts" / "lib")
             return
         if required:
@@ -1206,6 +1157,65 @@ def _copy_skill_resources(root: Path, skill_dir: Path, resources: dict[str, list
                 copy_file(init, skill_dir / "scripts" / "lib" / "__init__.py")
             for helper in sorted(required):
                 copy_file(helper, skill_dir / "scripts" / "lib" / helper.name)
+
+
+def system_modeller_skill_tool_routing(cfg: dict, skill: dict, scripts: list[str]) -> str:
+    """Explicitly resolve legacy core tool references for independently installed Skills."""
+    if cfg.get("project", {}).get("id") != "system-modeller":
+        return ""
+    import re
+
+    declared = {
+        Path(tool["script"]).name
+        for tool in normalize_tool_contract(cfg).get("tools", [])
+        if tool.get("type") == "script" and tool.get("script")
+    }
+    selected = {Path(path).name for path in scripts}
+    if not selected <= declared:
+        raise ValueError(f"Unknown runtime script in {skill['id']}: {selected - declared}")
+    owners = {
+        Path(ref).name: other["id"]
+        for other in canonical_skill_definitions(cfg)
+        for ref in other.get("scripts", []) or []
+        if Path(ref).name not in selected and Path(ref).name != "validate.py"
+    }
+    lines = [
+        "## Installed tool availability (authoritative)",
+        "",
+        "The canonical core below describes the complete end-to-end workflow, not a list "
+        "of scripts installed with this individual Skill. Only the scripts listed in "
+        "this Skill's Scripts section are local executable resources. Never attempt "
+        "to execute a missing local script or claim it ran.",
+        "",
+        "Resolve canonical `scripts/*.py` examples as follows:",
+        "",
+    ]
+    for name in sorted(declared):
+        if name in selected:
+            lines.append(f"- `scripts/{name}`: available locally in this Skill.")
+        else:
+            other_owners = [
+                item["id"] for item in canonical_skill_definitions(cfg)
+                if any(Path(ref).name == name for ref in item.get("scripts", []) or [])
+            ]
+            message = (
+                "Use an installed Skill providing it (" + ", ".join(f"`{item}`" for item in other_owners)
+                + "), or another verified compatible runtime tool."
+                if other_owners else
+                "Use another verified compatible runtime tool if available."
+            )
+            lines.append(
+                f"- `scripts/{name}`: NOT installed in this Skill. {message} "
+                "Otherwise follow the canonical safe fallback rules; never bypass required validation."
+            )
+    lines.extend([
+        "",
+        "Before any canonical model mutation, reliable validation is mandatory. "
+        "If the required operation cannot be carried out with installed scripts, "
+        "an activated dependency or a verified equivalent, stop and explain the blocker.",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def _system_modeller_runtime_resources(root: Path, skill_dir: Path) -> None:
@@ -1221,194 +1231,235 @@ def _system_modeller_runtime_resources(root: Path, skill_dir: Path) -> None:
         copy_tree_filtered(source, skill_dir / directory)
 
 
+def prepare_skill_packages(
+    root: Path, cfg: dict, skills_root: Path, *,
+    compatibility: str | None = None, runtime: str = "standalone", version: str | None = None,
+    include_canonical_behavior: bool = True,
+    frontmatter_metadata: dict[str, str] | None = None,
+) -> Iterator[tuple[str, Path, str]]:
+    """Prepare canonical Skill resources and text; adapters own host-specific additions."""
+    definitions = canonical_skill_definitions(cfg)
+    validate_skill_dependencies(definitions)
+    include_all_shared_helpers = cfg.get("project", {}).get("id") == "gpt-byggaren"
+    for skill in definitions:
+        skill_id = skill["id"]
+        skill_dir = skills_root / skill_id
+        resources = resolve_plugin_skill_resources(root, cfg, skill)
+        _copy_skill_resources(
+            root, skill_dir, resources,
+            include_all_shared_helpers=include_all_shared_helpers,
+        )
+        body = compile_skill_markdown(
+            dict(skill, **resources),
+            compatibility=compatibility,
+            canonical_instruction=skill_instruction(root, cfg, definitions, skill, runtime=runtime),
+            include_canonical_behavior=include_canonical_behavior,
+            runtime_requirements=plugin_script_runtime_requirements(cfg, resources["scripts"]),
+            frontmatter_metadata=frontmatter_metadata,
+        )
+        _system_modeller_runtime_resources(root, skill_dir)
+        (skill_dir / "VERSION").write_text((version or (root / "VERSION").read_text().strip()) + "\n", encoding="utf-8")
+        helpers = []
+        if "scripts/model.py" in resources["scripts"]:
+            helpers.append("ids.py")
+        if "scripts/report.py" in resources["scripts"]:
+            helpers.extend(("diagram_complexity.py", "pdf_contract.py", "report_profile.py", "sequence_diagrams.py", "view_split.py"))
+        for helper in helpers:
+            copy_file(root / "scripts" / helper, skill_dir / "scripts" / helper)
+        body = body.replace("## Canonical behavior", system_modeller_skill_tool_routing(cfg, skill, resources["scripts"]) + "\n## Canonical behavior", 1)
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        yield skill_id, skill_dir, body
+
+
+def openai_skill_handoff(
+    root: Path, cfg: dict, skill_id: str, skill_dir: Path, skill_markdown: str, version: str,
+) -> str:
+    """Add OpenAI-specific release identity, engine access, and handoff guidance."""
+    # Keep release identity readable through the installed Skill itself.
+    # Top-level plugin.json and VERSION may not be exposed by the host.
+    skill_markdown = skill_markdown.replace(
+        "  source: generated-from-canonical-project\n",
+        "  source: generated-from-canonical-project\n"
+        + f"  plugin_id: {cfg['project']['id']}\n"
+        + f"  plugin_version: {version}\n",
+        1,
+    )
+    if cfg.get("project", {}).get("id") == "gpt-byggaren" and skill_id == "distribution-and-parity":
+        skill_markdown += (
+            "\\n## Mandatory engine access self-test\\n\\n"
+            "Before building a generated GPT, run "
+            "`scripts/selftest_distribution_engine.py --source <materialized-engine-root>` "
+            "in a compatible Python workspace. The self-test checks source files, "
+            "materialization, SHA-256 integrity, the original installer and a "
+            "smoke build of the configured runtime targets. Report the first failed stage and its "
+            "error verbatim. If no writable workspace or Python execution "
+            "is available, report materialize/installer as unavailable; "
+            "never claim self-test success or invent an alternative packager.\\n"
+        )
+    if cfg.get("project", {}).get("id") == "gpt-byggaren":
+        is_ci_version = version == "0.0.0-ci" or version.endswith("-ci")
+        release_link = (
+            "https://github.com/erland/gpt-byggaren/releases/download/"
+            f"v{version}/gpt-byggaren-engine-{version}.zip"
+        )
+        delivery_instruction = (
+            "This is a CI/test Plugin version. Do not reference GitHub Actions, "
+            "CI artifacts or pretend a Release asset exists. If an actual downloadable "
+            "file cannot be exported, simply ask the user to attach "
+            f"`gpt-byggaren-engine-{version}.zip` and continue in source-only fallback."
+            if is_ci_version else
+            "For a released Plugin, present this exact-version direct download "
+            "link to the Engine ZIP in the corresponding GitHub Release: "
+            + release_link
+            + " . Tell the user to open this link, download the Engine ZIP, attach the ZIP in this conversation, and then say Gör nästa steg. Do not use latest or a different release version."
+        )
+        skill_markdown += (
+            "\n## Plugin engine preflight and handoff\n\n"
+            "At the first actual GPT project creation or resumption, first "
+            "try the original packaged engine in `scripts/distribution-engine/`. "
+            "Only if direct execution is unavailable, run a "
+            "one-time, non-blocking engine access preflight. Do not check on "
+            "unrelated questions or repeatedly on every turn. Test whether "
+            f"a user-attached `gpt-byggaren-engine-{version}.zip` is a real readable "
+            "file in the Python workspace. "
+            "If missing, explain the actual download-and-attach steps in the conversation language, not merely the Engine name. "
+            "If accessible, run the unchanged canonical integrity checks and "
+            "self-test and reuse the engine in the current workspace. "
+            "The fallback Engine ZIP is distributed separately through the matching "
+            "release, not embedded in this Plugin. Never invent a sandbox "
+            "download or claim an inaccessible file was exported. "
+            + delivery_instruction
+            + " If the user does not attach the file, continue with explicitly "
+              "unverified declarative source-only fallback. Never use a "
+              "GitHub Python downloader, alternative packager or MCP.\n"
+        )
+        if skill_id == "distribution-and-parity":
+            # Reuse canonical packaging to expose original scripts as Work files.
+            bundle_distribution_engine(root, skill_dir / "scripts")
+            copy_file(root / "scripts" / "selftest_distribution_engine.py",
+                      skill_dir / "scripts" / "selftest_distribution_engine.py")
+            skill_markdown += (
+                "\n## Direct installed engine execution (preferred)\n\n"
+                "If the installed Skill scripts are exposed as real files, run the original "
+                "`scripts/distribution-engine/scripts/detect_plugin_engine_runtime.py` "
+                "as a file with `--engine-root` set to the observed installed "
+                "Skill's `scripts/distribution-engine/` and optionally "
+                "`--fallback-zip` pointing at an actual attached ZIP. "
+                "If the detector itself is inaccessible, do NOT copy or simulate it: "
+                "use the existing attached Engine ZIP preflight directly. "
+                "Read the JSON mode when the detector actually runs: direct, "
+                "zip_fallback, or blocked. A zip_fallback result only proves "
+                "file presence: validate archive identity, version, hashes, "
+                "safe paths and original self-test before declaring success. "
+                "Direct means files are present, NOT that self-test passed. "
+                "Do not silently fall back when a real self-test fails. "
+                "Then check whether "
+                "`scripts/distribution-engine/scripts/selftest_distribution_engine.py` "
+                "is a real file relative to the installed Skill. The engine root "
+                "is `scripts/distribution-engine/`. Execute the original "
+                "self-test with `--source` set to that engine root, and record "
+                "actual stdout, stderr and exit code. Run the original canonical "
+                "installer and builders only after a PASS, with a separate "
+                "writable project workspace outside the plugin cache. "
+                "Never simulate execution or reconstruct scripts. Only fall "
+                "back to the separately released Engine ZIP if direct file "
+                "access or execution is unavailable; report actual test errors.\n"
+            )
+    if cfg.get("project", {}).get("id") == "system-modeller":
+        engine_file = f"system-modeller-engine-{version}.zip"
+        engine_url = (
+            "https://github.com/erland/gpt-system-modeller/releases/download/"
+            f"v{version}/{engine_file}"
+        )
+        skill_markdown += (
+            "\n## Work-first execution and Engine ZIP fallback\n\n"
+            "For read-only explanation, planning and conceptual diagrams, do not request an Engine. "
+            "In Work, if the installed files are accessible but Python fails with "
+            "ModuleNotFoundError for yaml or jsonschema, use an approved isolated "
+            "Python environment to install PyYAML and jsonschema and retry direct "
+            "validation before considering an Engine ZIP. Do not modify the plugin cache. "
+            "In Chat without actual script execution, provide read-only analysis but "
+            "do not claim deterministic validation or canonical mutation; for such "
+            "tasks explain how to use Work or attach the version-matched Engine ZIP "
+            "to a Python-capable workspace. Attaching ZIP alone does not grant "
+            "execution capability. "
+            "For a concrete project validation or mutation, first check whether Work offers "
+            "an actual writable Python workspace and whether this Skill's installed scripts, "
+            "schemas and metamodel can be materialized and run. Do not merely assume access "
+            "because SKILL.md lists files. Verify direct execution with a real validator call. "
+            "If this succeeds, use installed resources and do not request the Engine. "
+            "If direct execution is unavailable, look for a real, user-attached "
+            f"`{engine_file}` in the current Python workspace. "
+            "Never claim the attached ZIP is accessible without checking its existence. "
+            "If it is missing, give the user this exact-version GitHub Release download link: "
+            + (engine_url if version != "0.0.0-ci" else
+               f"(CI build only: {engine_file} has no public release link)") +
+            ". Explain that the user should download the Engine ZIP, attach it in this "
+            "conversation and ask to continue. Do not claim the download or attachment "
+            "has happened. Do not substitute the latest release or a different version. "
+            "After attachment, safely extract into a fresh workspace; reject unsafe paths, "
+            "symlinks, excessive archive sizes and duplicate entries, then run "
+            "`python -B scripts/selftest_system_modeller_engine.py` to verify all SHA-256 "
+            "hashes and real reference-project validation before using any Engine script. "
+            "Install declared dependencies only in an approved compatible environment. "
+            "Without a verified validator, stop before canonical model mutation. "
+            "Report unavailable functionality instead of simulating success.\n"
+        )
+    if cfg.get("project", {}).get("id") == "system-modeller":
+        skill_markdown += ("\n## Installed runtime contract\n\nRead `references/runtime-contract.json` for the actual plugin "
+                           "runtime tool contract. For validate and model, `runtime_fallback: block` means manual review is not a substitute for deterministic execution.\n")
+        return skill_markdown
+    # Generic Engine handoff for generated GPT projects; no embedded scripts.
+    if cfg.get("project", {}).get("id") != "gpt-byggaren":
+        from lib.engine_package import engine_config, engine_filename
+        if engine_config(cfg):
+            engine_name = engine_filename(cfg, version)
+            is_test = version.endswith("-ci") or version.startswith("0.0.0-")
+            engine_cfg = cfg["engine"]
+            release_repo = engine_cfg.get("release_repository")
+            link = (
+                f"https://github.com/{release_repo}/releases/download/v{version}/{engine_name}"
+                if isinstance(release_repo, str) and "/" in release_repo and not is_test
+                else None
+            )
+            handoff = (
+                f"Direct Engine ZIP download for this exact release: {link}. "
+                if link else
+                "No verified release download link is configured for this build. "
+            )
+            skill_markdown += (
+                "\n## Executable Engine ZIP preflight\n\n"
+                "For tasks requiring execution, first determine whether the "
+                "bundled Skill script resources and their declared dependencies "
+                "are directly executable in the current host. If they are, "
+                "run those resources directly without asking for an Engine ZIP. "
+                "Only if direct execution is unavailable or the bundled "
+                "resources are insufficient, check once for a real user-attached "
+                f"`{engine_name}` in the Python workspace. "
+                "The Plugin does not embed the executable engine. "
+                + handoff +
+                "If fallback is needed and the Engine ZIP is missing, ask once "
+                "for that exact file; permit non-executable work without falsely "
+                "claiming a completed build. "
+                "Before execution, verify engine-package.json, expected engine_id "
+                f"({cfg['project']['id']}), version ({version}), file hashes, "
+                "and safe relative paths; execute only the declared selftest "
+                f"({engine_cfg['selftest']}) in a compatible workspace. "
+                "Never invent an archive, link, test result or replacement engine.\n"
+            )
+    return skill_markdown
+
+
 def build_plugin(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
     """Build a portable skills-first OpenAI Plugin v1 distribution."""
     out = build_root / "plugin"
     ensure_clean_dir(out)
     write_plugin_manifest(out, cfg, version)
+    projected_instruction(root, cfg, canonical_skill_definitions(cfg))
 
-    canonical_instruction = projected_instruction(root, cfg, canonical_skill_definitions(cfg))
-    validate_skill_dependencies(canonical_skill_definitions(cfg))
     built_skills: list[str] = []
-    for skill in canonical_skill_definitions(cfg):
-        skill_id = skill["id"]
-        skill_dir = out / "skills" / skill_id
-        resources = resolve_plugin_skill_resources(root, cfg, skill)
-        _copy_skill_resources(root, skill_dir, resources)
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            _system_modeller_runtime_resources(root, skill_dir)
-        if resources.get("scripts") and (root / "scripts" / "lib").exists():
-            copy_tree_filtered(root / "scripts" / "lib", skill_dir / "scripts" / "lib")
-
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            skill_markdown_routing = system_modeller_skill_tool_routing(cfg, skill, resources["scripts"])
-        else:
-            skill_markdown_routing = ""
-        compiled_skill = dict(skill)
-        compiled_skill.update(resources)
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_markdown = compile_skill_markdown(
-            compiled_skill,
-            tool_routing=skill_markdown_routing,
-            canonical_instruction=skill_instruction(root, cfg, canonical_skill_definitions(cfg), skill),
-            include_canonical_behavior=True,
-            runtime_requirements=plugin_script_runtime_requirements(cfg, resources["scripts"]),
-        )
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            engine_file = f"system-modeller-engine-{version}.zip"
-            engine_url = (
-                "https://github.com/erland/gpt-system-modeller/releases/download/"
-                f"v{version}/{engine_file}"
-            )
-            skill_markdown += (
-                "\n## Work-first execution and Engine ZIP fallback\n\n"
-                "For read-only explanation, planning and conceptual diagrams, do not request an Engine. "
-                "In Work, if the installed files are accessible but Python fails with "
-                "ModuleNotFoundError for yaml or jsonschema, use an approved isolated "
-                "Python environment to install PyYAML and jsonschema and retry direct "
-                "validation before considering an Engine ZIP. Do not modify the plugin cache. "
-                "In Chat without actual script execution, provide read-only analysis but "
-                "do not claim deterministic validation or canonical mutation; for such "
-                "tasks explain how to use Work or attach the version-matched Engine ZIP "
-                "to a Python-capable workspace. Attaching ZIP alone does not grant "
-                "execution capability. "
-                "For a concrete project validation or mutation, first check whether Work offers "
-                "an actual writable Python workspace and whether this Skill's installed scripts, "
-                "schemas and metamodel can be materialized and run. Do not merely assume access "
-                "because SKILL.md lists files. Verify direct execution with a real validator call. "
-                "If this succeeds, use installed resources and do not request the Engine. "
-                "If direct execution is unavailable, look for a real, user-attached "
-                f"`{engine_file}` in the current Python workspace. "
-                "Never claim the attached ZIP is accessible without checking its existence. "
-                "If it is missing, give the user this exact-version GitHub Release download link: "
-                + (engine_url if version != "0.0.0-ci" else
-                   f"(CI build only: {engine_file} has no public release link)") +
-                ". Explain that the user should download the Engine ZIP, attach it in this "
-                "conversation and ask to continue. Do not claim the download or attachment "
-                "has happened. Do not substitute the latest release or a different version. "
-                "After attachment, safely extract into a fresh workspace; reject unsafe paths, "
-                "symlinks, excessive archive sizes and duplicate entries, then run "
-                "`python -B scripts/selftest_system_modeller_engine.py` to verify all SHA-256 "
-                "hashes and real reference-project validation before using any Engine script. "
-                "Install declared dependencies only in an approved compatible environment. "
-                "Without a verified validator, stop before canonical model mutation. "
-                "Report unavailable functionality instead of simulating success.\n"
-            )
-        if cfg.get("project", {}).get("id") == "gpt-byggaren" and skill_id == "distribution-and-parity":
-            skill_markdown += (
-                "\\n## Mandatory engine access self-test\\n\\n"
-                "Before building a generated GPT, run "
-                "`scripts/selftest_distribution_engine.py --source <materialized-engine-root>` "
-                "in a compatible Python workspace. The self-test checks source files, "
-                "materialization, SHA-256 integrity, the original installer and a "
-                "six-archive smoke build. Report the first failed stage and its "
-                "error verbatim. If no writable workspace or Python execution "
-                "is available, report materialize/installer as unavailable; "
-                "never claim self-test success or invent an alternative packager.\\n"
-            )
-        if cfg.get("project", {}).get("id") == "gpt-byggaren":
-            is_ci_version = version == "0.0.0-ci" or version.endswith("-ci")
-            release_link = (
-                "https://github.com/erland/gpt-byggaren/releases/download/"
-                f"v{version}/gpt-byggaren-engine-{version}.zip"
-            )
-            delivery_instruction = (
-                "This is a CI/test Plugin version. Do not reference GitHub Actions, "
-                "CI artifacts or pretend a Release asset exists. If an actual downloadable "
-                "file cannot be exported, simply ask the user to attach "
-                f"`gpt-byggaren-engine-{version}.zip` and continue in source-only fallback."
-                if is_ci_version else
-                "For a released Plugin, present this exact-version direct download "
-                "link to the Engine ZIP in the corresponding GitHub Release: "
-                + release_link
-                + " . Tell the user to open this link, download the Engine ZIP, attach the ZIP in this conversation, and then say Gör nästa steg. Do not use latest or a different release version."
-            )
-            skill_markdown += (
-                "\n## Plugin engine preflight and handoff\n\n"
-                "At the first actual GPT project creation or resumption, first " 
-                "try the original packaged engine in `scripts/distribution-engine/`. "
-                "Only if direct execution is unavailable, run a "
-                "one-time, non-blocking engine access preflight. Do not check on "
-                "unrelated questions or repeatedly on every turn. Test whether "
-                f"a user-attached `gpt-byggaren-engine-{version}.zip` is a real readable "
-                "file in the Python workspace. "
-                "If missing, explain the actual download-and-attach steps in the conversation language, not merely the Engine name. "
-                "If accessible, run the unchanged canonical integrity checks and "
-                "self-test and reuse the engine in the current workspace. "
-                "The fallback Engine ZIP is distributed separately through the matching "
-                "release, not embedded in this Plugin. Never invent a sandbox "
-                "download or claim an inaccessible file was exported. "
-                + delivery_instruction
-                + " If the user does not attach the file, continue with explicitly "
-                  "unverified declarative source-only fallback. Never use a "
-                  "GitHub Python downloader, alternative packager or MCP.\n"
-            )
-            if skill_id == "distribution-and-parity":
-                # Reuse canonical packaging to expose original scripts as Work files.
-                bundle_distribution_engine(root, skill_dir / "scripts")
-                copy_file(root / "scripts" / "selftest_distribution_engine.py",
-                          skill_dir / "scripts" / "selftest_distribution_engine.py")
-                skill_markdown += (
-                    "\n## Direct installed engine execution (preferred)\n\n"
-                    "If the installed Skill scripts are exposed as real files, run the original "
-                    "`scripts/distribution-engine/scripts/detect_plugin_engine_runtime.py` "
-                    "as a file with `--engine-root` set to the observed installed "
-                    "Skill's `scripts/distribution-engine/` and optionally "
-                    "`--fallback-zip` pointing at an actual attached ZIP. "
-                    "If the detector itself is inaccessible, do NOT copy or simulate it: "
-                    "use the existing attached Engine ZIP preflight directly. "
-                    "Read the JSON mode when the detector actually runs: direct, "
-                    "zip_fallback, or blocked. A zip_fallback result only proves "
-                    "file presence: validate archive identity, version, hashes, "
-                    "safe paths and original self-test before declaring success. "
-                    "Direct means files are present, NOT that self-test passed. "
-                    "Do not silently fall back when a real self-test fails. "
-                    "Then check whether "
-                    "`scripts/distribution-engine/scripts/selftest_distribution_engine.py` "
-                    "is a real file relative to the installed Skill. The engine root "
-                    "is `scripts/distribution-engine/`. Execute the original "
-                    "self-test with `--source` set to that engine root, and record "
-                    "actual stdout, stderr and exit code. Run the original canonical "
-                    "installer and builders only after a PASS, with a separate "
-                    "writable project workspace outside the plugin cache. "
-                    "Never simulate execution or reconstruct scripts. Only fall "
-                    "back to the separately released Engine ZIP if direct file "
-                    "access or execution is unavailable; report actual test errors.\n"
-                )
-        # Engine fallback is a second choice: installed resources may execute in Work.
-        if cfg.get("project", {}).get("id") != "gpt-byggaren":
-            from lib.engine_package import engine_config, engine_filename
-            if engine_config(cfg):
-                engine_name = engine_filename(cfg, version)
-                is_test = version.endswith("-ci") or version.startswith("0.0.0-")
-                release_repo = cfg["engine"].get("release_repository")
-                url = (
-                    f"https://github.com/{release_repo}/releases/download/v{version}/{engine_name}"
-                    if isinstance(release_repo, str) and "/" in release_repo and not is_test
-                    else None
-                )
-                # System Modeller's canonical Work-first section already gives its
-                # release URL. Never append a contradictory ZIP-first preflight.
-                if cfg.get("project", {}).get("id") != "system-modeller":
-                    skill_markdown += (
-                        "\n## Executable Engine ZIP preflight\n\n"
-                        "For executable tasks, first try installed scripts if accessible "
-                        "in Work; do not claim they ran without real execution. "
-                        f"If unavailable, check whether `{engine_name}` is attached. "
-                        + (f"Download exact-version Engine ZIP: {url}. " if url
-                           else "No public release link for this CI build. ") +
-                        "If needed, ask the user to attach that ZIP and verify "
-                        "its integrity and self-test before execution. "
-                        "Never mutate a canonical model without verified validation.\n"
-                    )
-        if cfg.get("project", {}).get("id") == "system-modeller":
-            skill_markdown += (
-                "\n## Installed runtime contract\n\n"
-                "Read `references/runtime-contract.json` for the actual plugin "
-                "runtime tool contract. For validate and model, "
-                "`runtime_fallback: block` means manual review is not a substitute "
-                "for deterministic execution.\n"
-            )
+    for skill_id, skill_dir, skill_markdown in prepare_skill_packages(root, cfg, out / "skills", version=version):
+        skill_markdown = openai_skill_handoff(root, cfg, skill_id, skill_dir, skill_markdown, version)
         (skill_dir / "SKILL.md").write_text(skill_markdown, encoding="utf-8")
         built_skills.append(skill_id)
 
@@ -1425,17 +1476,13 @@ def build_plugin(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
         encoding="utf-8",
     )
     (out / "VERSION").write_text(version + "\n", encoding="utf-8")
-    runtime_contract_json = (
-        json.dumps(plugin_runtime_contract(cfg, built_skills), ensure_ascii=False, indent=2) + "\n"
+    (out / "runtime-contract.json").write_text(
+        json.dumps(plugin_runtime_contract(cfg, built_skills), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
-    (out / "runtime-contract.json").write_text(runtime_contract_json, encoding="utf-8")
-    if cfg.get("project", {}).get("id") == "system-modeller":
-        # Each skill must expose a readable copy to skills.read in Chat.
-        for skill_id in built_skills:
-            target = out / "skills" / skill_id / "references" / "runtime-contract.json"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(runtime_contract_json, encoding="utf-8")
 
+    for skill_id in built_skills:
+        copy_file(out / "runtime-contract.json", out / "skills" / skill_id / "references" / "runtime-contract.json")
     write_manifest(out, cfg["project"]["id"] + "-plugin", version, "plugin.json")
     manifest_path = out / "MANIFEST.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1444,6 +1491,157 @@ def build_plugin(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
     manifest["skills"] = built_skills
     manifest["contract_snapshot"] = "runtime-contract.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def claude_plugin_start_skill(cfg: dict, version: str, definitions: list[dict]) -> str | None:
+    """Generate a Claude-only, user-invoked router without duplicating behavior."""
+    if len(definitions) <= 1 or any(skill["id"] == "start" for skill in definitions):
+        return None
+
+    plugin_id = cfg["project"]["id"]
+    frontmatter = {
+        "name": "start",
+        "description": "Start this plugin and choose the appropriate skill for the user's task.",
+        "disable-model-invocation": True,
+        "metadata": {
+            "source": "generated-claude-plugin-router",
+            "plugin_id": plugin_id,
+            "plugin_version": version,
+        },
+    }
+    routes = [
+        f"- `/{plugin_id}:{skill['id']}`: {' '.join(skill['description'].split())}"
+        for skill in definitions
+    ]
+    return "\n".join([
+        "---",
+        yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).rstrip(),
+        "---",
+        "",
+        "# Start",
+        "",
+        "User request (if supplied): $ARGUMENTS",
+        "",
+        "Use the request and current conversation/project context to select the most relevant skill below.",
+        "If the request is clear, activate that skill using the host's native Skill mechanism "
+        "(the fully qualified name without the leading slash), passing the original request "
+        "and retaining relevant context. Follow its instructions and use its own packaged resources.",
+        "For multi-step work, start with the appropriate skill and follow its declared handoffs "
+        "as needed; do not activate every skill in advance.",
+        "If there is no clear task or a material ambiguity remains, ask a concise clarifying question.",
+        "Do not invoke this start skill again. Do not invent skill names, bypass required checks, "
+        "or simulate unavailable tools or skill activation.",
+        "If the host cannot activate the selected skill, tell the user which command to invoke "
+        "directly and preserve the original task.",
+        "",
+        "## Available skills",
+        "",
+        *routes,
+        "",
+    ])
+
+
+def build_claude_plugin(root: Path, cfg: dict, build_root: Path, version: str) -> Path:
+    """Build an installable personal Claude Plugin from canonical Skills."""
+    out = build_root / "claude-plugin"
+    ensure_clean_dir(out)
+    manifest_path = out / ".claude-plugin" / "plugin.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        json.dumps(claude_plugin_manifest(cfg, version), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    definitions = canonical_skill_definitions(cfg)
+    projected_instruction(root, cfg, definitions)
+    built_skills = []
+    is_builder = cfg["project"]["id"] == "gpt-byggaren"
+    from lib.engine_package import engine_config, engine_filename
+    project_engine = engine_config(cfg)
+    for skill_id, skill_dir, body in prepare_skill_packages(
+        root, cfg, out / "skills", version=version,
+        frontmatter_metadata={"plugin_id": cfg["project"]["id"], "plugin_version": version},
+    ):
+        body += (
+            "\n## Claude Plugin execution\n\n"
+            "Resolve packaged resources from this installed Skill. "
+            "Use a separate writable project workspace, not the plugin installation/cache. "
+            "Run original scripts only when files, permissions and dependencies are available. "
+            "Report actual execution results or apply the declared fallback; do not simulate success.\n"
+        )
+        if is_builder:
+            body += (
+                "\n## GPT Builder engine access\n\n"
+                "For project creation or resumption, activate the distribution-and-parity Skill "
+                "and use its original bundled engine. Do not apply the ChatGPT Plugin attachment "
+                "procedure merely because this is a plugin. If the engine cannot be accessed or "
+                "executed, explain the blocker and allow only explicitly unverified source work.\n"
+            )
+            if skill_id == "distribution-and-parity":
+                bundle_distribution_engine(root, skill_dir / "scripts")
+                body += (
+                    "\nResolve the bundled engine root relative to this Skill at "
+                    "`scripts/distribution-engine/`. Run the original "
+                    "`scripts/distribution-engine/scripts/selftest_distribution_engine.py` "
+                    "with `--source` pointing to that root, using compatible Python with "
+                    "PyYAML and jsonschema. Require a PASS before running its installer/builders "
+                    "in a separate writable workspace. Do not invent a replacement engine.\n"
+                )
+        elif project_engine:
+            body += (
+                "\n## Project engine fallback\n\n"
+                "Prefer directly packaged script resources. If they are insufficient, use the "
+                f"matching project Engine ZIP `{engine_filename(cfg, version)}` from the same "
+                "delivery in a separate workspace. Validate archive identity, version, safe paths "
+                "and file hashes, then run its declared self-test. Never claim execution without evidence.\n"
+            )
+        (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+        built_skills.append(skill_id)
+
+    if not built_skills:
+        raise SystemExit("Claude Plugin requires at least one Skill")
+
+    start_skill = claude_plugin_start_skill(cfg, version, definitions)
+    if start_skill is not None:
+        start_dir = out / "skills" / "start"
+        start_dir.mkdir()
+        (start_dir / "SKILL.md").write_text(start_skill, encoding="utf-8")
+        built_skills.insert(0, "start")
+
+    readme_template = cfg.get("runtime", {}).get("claude_plugin", {}).get("templates", {}).get(
+        "readme", "templates/README.claude-plugin.md.tpl"
+    )
+    template_path = root / readme_template
+    if not template_path.is_file() or not template_path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Missing or unsafe Claude Plugin README template")
+    (out / "README.md").write_text(
+        render_template(template_path.read_text(encoding="utf-8"), {
+            "GPT_NAME": cfg["project"]["name"],
+            "VERSION": version,
+            "SKILLS": "\n".join(
+                f"- `/{cfg['project']['id']}:{skill_id}`" for skill_id in built_skills
+            ),
+        }) + (
+            f"\nStart with `/{cfg['project']['id']}:start` followed by your request; "
+            "it selects the relevant skill. Direct skill commands still work.\n"
+            if start_skill is not None else ""
+        ), encoding="utf-8",
+    )
+    (out / "VERSION").write_text(version + "\n", encoding="utf-8")
+    (out / "runtime-contract.json").write_text(
+        json.dumps(claude_plugin_runtime_contract(cfg, built_skills), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_manifest(out, cfg["project"]["id"] + "-claude-plugin", version, ".claude-plugin/plugin.json")
+    path = out / "MANIFEST.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest.update({
+        "adapter_id": "claude_plugin",
+        "plugin_manifest": ".claude-plugin/plugin.json",
+        "skills": built_skills,
+        "contract_snapshot": "runtime-contract.json",
+    })
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out
 
 
@@ -1480,6 +1678,15 @@ def _opencode_tool_wrapper(tool: dict, script_ref: str) -> str:
         else:
             command_lines = """
     const cmd = ["python3", script, "--output-dir", path.resolve(projectRoot, args.outputDir ?? "exports")]"""
+    elif tool_id in ("presentation_plan_validate", "pptx_validate"):
+        arg_schema += ',\n    file: tool.schema.string().min(1).describe("Path to presentation-plan.md or PPTX file, relative to the target project")'
+        command_lines = """
+    const file = path.resolve(projectRoot, args.file)
+    const relative = path.relative(projectRoot, file)
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+      throw new Error("File must be within projectRoot")
+    }
+    const cmd = ["python3", script, file]"""
     elif tool_id in ("project-integrity",):
         arg_schema += ',\n    operation: tool.schema.enum(["verify", "status"]).optional()'
         command_lines = """
@@ -1612,12 +1819,12 @@ def build_opencode(root: Path, cfg: dict, build_root: Path, version: str) -> Pat
             if p.is_file() and p.name != "KNOWLEDGE.md":
                 copy_file(p, knowledge_target / p.relative_to(knowledge_root))
 
-    built_skills = build_opencode_skills(root, cfg, out)
+    built_skills = build_opencode_skills(root, cfg, out, version)
     tool_integrations = build_opencode_tools(root, cfg, out)
-    if cfg.get("project", {}).get("id") == "system-modeller":
-        for directory in ("schemas", "metamodel"):
-            copy_tree_filtered(root / directory, out / directory)
-
+    for directory in ("schemas", "metamodel"):
+        copy_tree_filtered(root / directory, out / directory)
+    for helper in ("ids.py", "diagram_complexity.py", "pdf_contract.py", "report_profile.py", "sequence_diagrams.py", "view_split.py"):
+        copy_file(root / "scripts" / helper, out / "scripts" / helper)
 
     contract_ref = runtime_cfg["layout"]["runtime_contract"]
     contract_path = out / contract_ref
@@ -1659,6 +1866,7 @@ RUNTIME_BUILDERS = {
     "custom_gpt": build_custom,
     "claude": build_claude,
     "claude_skills": build_claude_skills,
+    "claude_plugin": build_claude_plugin,
     "opencode": build_opencode,
     "plugin": build_plugin,
 }
@@ -1728,6 +1936,10 @@ def artifact_type_for_distribution(cfg: dict, filename: str, version: str) -> st
     project_id = cfg["project"]["id"]
     if filename == f"{project_id}-project-{version}.zip":
         return "project_zip"
+
+    from lib.engine_package import engine_config, engine_filename
+    if engine_config(cfg) and filename == engine_filename(cfg, version):
+        return "engine_zip"
 
     for target_cfg in (cfg.get("build_system", {}).get("runtime_targets") or {}).values():
         pattern = target_cfg.get("filename_pattern")
@@ -1864,7 +2076,8 @@ def main() -> int:
         stable_write_zip(project_zip, root, project_files(root))
 
     from lib.engine_package import package_engine
-    if "plugin" in targets and cfg.get("runtime", {}).get("plugin", {}).get("enabled"):
+    if any(target in targets and cfg.get("runtime", {}).get(target, {}).get("enabled")
+           for target in ("plugin", "claude_plugin")):
         package_engine(root, cfg, version, dist)
 
     write_checksums(dist)

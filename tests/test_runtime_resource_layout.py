@@ -13,6 +13,7 @@ def test_runtime_layout_and_validator(tmp_path):
     targets={
         "plugin":f"system-modeller-plugin-{VERSION}.zip",
         "claude-skills":f"system-modeller-claude-skills-{VERSION}.zip",
+        "claude-plugin":f"system-modeller-claude-plugin-{VERSION}.zip",
         "opencode":f"system-modeller-opencode-{VERSION}.zip",
     }
     for runtime,filename in targets.items():
@@ -26,7 +27,7 @@ def test_runtime_layout_and_validator(tmp_path):
             roots=[destination]
         else:
             roots=[destination/"skills"/skill for skill in SKILLS]
-        if runtime in ("plugin", "claude-skills"):
+        if runtime in ("plugin", "claude-skills", "claude-plugin"):
             import re
             declared = {"analyze.py", "context.py", "model.py", "package_project.py",
                         "report.py", "validate.py", "view.py"}
@@ -54,3 +55,11 @@ def test_runtime_layout_and_validator(tmp_path):
                                   capture_output=True,text=True,timeout=30)
             assert result.returncode==0,(runtime,root,result.stdout,result.stderr)
             assert "VALIDATION_OK" in result.stdout,(runtime,root,result.stdout)
+
+        report_root = destination if runtime == "opencode" else destination / "skills" / "arkitekturrapport"
+        report = subprocess.run(
+            [sys.executable, "-B", str(report_root / "scripts" / "report.py"), str(project)],
+            cwd=report_root, env={**os.environ, "PYTHONDONTWRITEBYTECODE":"1"},
+            capture_output=True, text=True, timeout=30)
+        assert report.returncode == 0, (runtime, report.stdout, report.stderr)
+        assert "Genererad av System Modeller " + VERSION in report.stdout

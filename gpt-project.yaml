@@ -8,22 +8,16 @@ project:
 
     '
 development:
-  plan: docs/development-plan-1.6.md
+  plan: docs/development-plan.md
   status: project-status.yaml
   human_readable_status: STATUS.md
-  status_schema: schemas/project-status.schema.json
   project_documentation:
   - PROJECT.md
-  - docs/product-vision.md
-  - docs/user-journeys.md
-  - docs/canonical-project-structure.md
 model_robustness:
   design_target: simpler_and_stronger_llms
   separate_model_instructions: false
   prefer_deterministic_validation: true
   max_core_policy_hops: 1
-  model_compatibility:
-    scenarios: evals/model-compatibility/
 structure:
   canonical_root: instructions
   instructions:
@@ -140,15 +134,6 @@ runtime:
     skills:
       enabled: true
       directory: .opencode/skills
-      definitions:
-      - id: gpt-project-workflow
-        name: gpt-project-workflow
-        description: Planera, återuppta och fortsätt ett GPT Byggaren-projekt utifrån
-          faktisk projektstatus.
-        references:
-        - docs/dynamic-planning.md
-        - docs/resume-flow.md
-        - docs/next-step-recommendation.md
     validation:
       require_agents_md: true
       require_runtime_contract: true
@@ -206,9 +191,15 @@ runtime:
       block_on_instruction_limit: true
       block_on_knowledge_limit: true
       block_on_misleading_core_functionality: true
+  claude_plugin:
+    enabled: true
+    role: peer_distribution
+    mode: claude_plugin
+    templates:
+      readme: templates/README.claude-plugin.md.tpl
 skills:
   contract_version: 1
-  schema: schemas/skill-contract.schema.json
+  schema: schemas/gpt-builder-skill-contract.schema.json
   mode: inferred
   definitions:
   - id: sparbarhet-och-osakerhet
@@ -257,6 +248,7 @@ skills:
     scripts:
     - scripts/validate.py
     - scripts/report.py
+    - scripts/view.py
   - id: projektleverans
     name: projektleverans
     description: Skilj systemprojekt från runtime-distributioner och leverera projekt.
@@ -266,6 +258,7 @@ skills:
     scripts:
     - scripts/validate.py
     - scripts/package_project.py
+  resource_policy: explicit
 capabilities:
   contract_version: 1
   schema: schemas/capability-contract.schema.json
@@ -366,7 +359,6 @@ tools:
     working_directory: workspace
     runtime_fallback: manual
 analysis:
-  recommendation_schema: schemas/analysis-recommendation.schema.json
   profiles:
   - simple
   - standard
@@ -396,8 +388,10 @@ release:
     - plugin_zip_when_enabled
     - checksums
     - delivery_manifest
-    enabled: false
-    default: false
+    - claude_plugin_zip_when_enabled
+    - claude_plugin_zip_when_enabled
+    enabled: true
+    default: true
   local:
     supported: true
     version_strategy_before_github_release: development_version
@@ -458,6 +452,7 @@ artifacts:
     validation_report: validation_report
     parity_report: parity_report
     checksums: checksums
+    claude_plugin_zip: runtime_package
 workspace_state:
   contract_version: 1
   schema: schemas/workspace-state-contract.schema.json
@@ -482,9 +477,8 @@ workspace_state:
     chat: conversation_or_file
     agent: workspace_file
 instructions:
-  architecture: docs/instruction-architecture.md
   mode: modular_skills
-  canonical: instructions/chat-runtime.md
+  canonical: canonical/core.md
   core: canonical/core.md
   assembly: canonical/assembly.json
   policies:
@@ -517,6 +511,7 @@ runtime_parity:
   - claude_skills
   - opencode
   - openai_plugin
+  - claude_plugin
   compared_categories:
   - behavior
   - capability
@@ -564,6 +559,7 @@ build_system:
   - claude_skills
   - opencode
   - plugin
+  - claude_plugin
   runtime_targets:
     chat:
       runtime_id: chatgpt_chat
@@ -595,6 +591,12 @@ build_system:
       builder: plugin
       artifact_type: plugin_zip
       filename_pattern: <project-id>-plugin-<version>.zip
+    claude_plugin:
+      builder: claude_plugin
+      runtime_key: claude_plugin
+      runtime_id: claude_plugin
+      artifact_type: claude_plugin_zip
+      filename_pattern: <project-id>-claude-plugin-<version>.zip
   output_root: dist
   working_root: build
   deterministic_zip: true
@@ -606,6 +608,7 @@ build_system:
   - .git/**
   - '**/__pycache__/**'
   - '**/.pytest_cache/**'
+  runtime_target_contract: 2
 ci:
   workflow: .github/workflows/ci.yml
   triggers:
@@ -673,7 +676,6 @@ testing:
     critical_evals_must_meet_threshold: true
 knowledge_architecture:
   canonical_root: instructions
-
 engine:
   enabled: true
   release_repository: erland/gpt-system-modeller
@@ -696,6 +698,8 @@ engine:
   - examples/reference-order-system/project
   - requirements-ci.txt
   - VERSION
+  - scripts/diagram_complexity.py
+  - scripts/pdf_contract.py
   required_files:
   - scripts/validate.py
   - scripts/model.py
@@ -705,3 +709,5 @@ engine:
   python_dependencies:
   - PyYAML
   - jsonschema
+build:
+  build_claude_plugin_zip: true
