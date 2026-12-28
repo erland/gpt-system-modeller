@@ -6,25 +6,18 @@ Målet är **systemförståelse före maximal implementationsdetalj**. Den kanon
 
 ## Status
 
-Plan A (MVP), Plan B (runtime-robusthet och rapportering) och Plan C (multi-runtime distributions) är implementerade.
-
-System Modeller byggs från samma canonical projektkontrakt till fem runtime-distributioner:
+Plan A (MVP), Plan B (runtime-robusthet och rapportering) och Plan C (multi-runtime distributions) är implementerade. Byggbasen är migrerad till GPT Byggaren **1.7.1** med sex aktiva runtime-mål. Föreslagen projekt-release är **v1.7.0**. Den historiska utvecklingsversionen i `VERSION` behålls för äldre regressioner; release-taggen styr paketets version.
 
 - Chat ZIP
-- Custom GPT
 - Claude Project
-- OpenCode workspace
+- Claude Skills
+- Claude Plugin (startkommando `/system-modeller:start`)
+- OpenCode
 - OpenAI Plugin
 
-Aktuell utvecklingsversion finns i [`VERSION`](VERSION). Maskinläsbar projektstatus finns i [`project-status.yaml`](project-status.yaml) och runtime-/capability-kontraktet i [`gpt-project.yaml`](gpt-project.yaml).
+Custom GPT är historiskt och ingår inte i den aktuella leveransen. Full modellmutation kräver verifierad Python-validering och skrivbar, beständig arbetsyta. System Modellers separata Engine ZIP finns som reservväg när installerade resurser inte kan exekveras.
 
-## GPT Byggaren 1.5.0
-
-Projektets multi-runtimearkitektur är migrerad till GPT Byggaren 1.5.0 med bibehållet canonical beteende och Plan C-status.
-
-System Modeller har fem aktiva peer runtimes: Chat ZIP, Custom GPT, Claude Project, OpenCode och OpenAI Plugin. Plugin är `equivalent_runtime_dependent`: full canonical mutation, validering, derivation och paketering kräver writable filesystem, persistent workspace/state och kompatibel Python code execution.
-
-Se [`docs/gpt-builder-1.5-runtime-migration.md`](docs/gpt-builder-1.5-runtime-migration.md), [`docs/openai-plugin-1.5-assessment.md`](docs/openai-plugin-1.5-assessment.md) och [`migration-status-1.5.yaml`](migration-status-1.5.yaml).
+Se [projektstatus](project-status.yaml), [projektkontrakt](gpt-project.yaml) och [migrationsplan](docs/development-plan.md).
 
 ## Grundprinciper
 
@@ -64,74 +57,19 @@ system-modeller/
 └── docs/             # design-, runtime- och användardokumentation
 ```
 
-## Runtime-distributioner
+## Bygg och verifiering
 
-### Chat
-
-Bygg:
+Den kanoniska byggmotorn 1.7.1 är installerad i källprojektet med bevarade System Modeller-adaptrar. Kör:
 
 ```bash
-python3 scripts/package_chat.py
+python3 -m pip install -r requirements-ci.txt
+python3 scripts/build_distributions.py --project-root . --version 1.7.0
+python3 scripts/validate_distributions.py --project-root .
+python3 scripts/verify_chat_main_parity.py --version 1.7.0
+python3 scripts/verify_system_modeller_engine.py --version 1.7.0
 ```
 
-Chat-paketet innehåller runtime-relevant canonical material och deterministiska scripts.
-
-### Custom GPT
-
-Bygg:
-
-```bash
-python3 scripts/package_custom_gpt.py
-```
-
-Custom GPT är en kompakt genererad projektion av samma canonical källor. Instruktionen hålls inom Custom GPT:s distributionsbudget och kompletteras med genererade Knowledge-filer.
-
-### Claude Project
-
-Bygg:
-
-```bash
-python3 scripts/package_claude.py
-```
-
-Claude Project innehåller Project Instructions, Knowledge, runtime contract och manifest. Lokal Python-scriptkörning betraktas som otillgänglig; canonical mutation ska stoppas om tillförlitlig validering inte kan utföras.
-
-### OpenCode
-
-Bygg:
-
-```bash
-python3 scripts/package_opencode.py
-```
-
-OpenCode-workspacet innehåller `AGENTS.md`, `.opencode/runtime-contract.json`, `opencode.json` och typade project-local custom tools. Muterande modelloperationer kräver approval.
-
-## Unified build
-
-Den rekommenderade buildvägen för projektet och samtliga runtimes är:
-
-```bash
-python3 scripts/ci_build.py --output-dir dist
-```
-
-Den producerar:
-
-- `system-modeller-project-vX.Y.Z.zip`
-- `system-modeller-chat-vX.Y.Z.zip`
-- `system-modeller-custom-gpt-vX.Y.Z.zip`
-- `system-modeller-claude-vX.Y.Z.zip`
-- `system-modeller-opencode-vX.Y.Z.zip`
-- `system-modeller-plugin-vX.Y.Z.zip`
-- `runtime-parity.yaml`
-- `SHA256SUMS.txt`
-- `build-manifest.yaml`
-- `delivery-manifest.yaml`
-
-Full lokal release-readiness:
-
-```bash
-python3 scripts/release_check.py --output-dir release-dist
-```
+Leveransen innehåller åtta ZIP-filer: källprojekt, sex runtimes och System Modeller Engine, samt `DELIVERY-MANIFEST.json` och `SHA256SUMS.txt`. Äldre paketerare bevaras för historiska regressionstester, inte som aktuell releaseväg.
 
 ## Systemprojekt
 
@@ -165,7 +103,7 @@ python3 scripts/package_project.py /path/to/system-project --output project.zip
 
 `.github/workflows/ci.yml` verifierar repositoryt, kör project hygiene och bygger den unified leveransen på pull requests, `main` och manuella körningar. CI använder den reserverade distributionsversionen `0.0.0-ci`.
 
-`.github/workflows/release.yml` triggas av en publicerad GitHub Release. Release-taggen är auktoritativ versionskälla och releasen bifogar projektpaketet, alla fem runtime-ZIP:ar, parity report, checksummor, build manifest och GPT delivery manifest. Endast release-jobbet har write-behörighet.
+`.github/workflows/release.yml` triggas av en publicerad GitHub Release. Release-taggen är auktoritativ versionskälla och releasen bifogar projektpaketet, sex runtime-ZIP:ar, Engine ZIP, checksummor och delivery manifest. Endast release-jobbet har write-behörighet.
 
 Se [`docs/github-actions.md`](docs/github-actions.md), [`docs/unified-build.md`](docs/unified-build.md), [`docs/runtime-parity-baseline.md`](docs/runtime-parity-baseline.md), [`docs/claude-project-distribution.md`](docs/claude-project-distribution.md) och [`docs/opencode-distribution.md`](docs/opencode-distribution.md).
 

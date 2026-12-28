@@ -1,3 +1,9 @@
+# v1.7.0 – releasekandidat
+
+- Migrering till GPT Byggaren 1.7.1, Claude Plugin med start-skill och sex runtime-mål.
+- Befintliga domänskills, skydd för validerad mutation och Engine-handoff bevarade.
+- Ingen publicerad release ännu.
+
 # Changelog
 
 ## 0.1.0-dev.57 – Plan C complete

@@ -97,7 +97,7 @@ jobs:
         run: |
           find . -type d \( -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
 
-      - name: Lint canonical 1.6.25 project
+      - name: Lint canonical 1.7.1 project
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python -B scripts/lint_gpt_project.py --project-root .
@@ -107,6 +107,9 @@ jobs:
 
       - name: Validate canonical distributions
         run: python scripts/validate_distributions.py --project-root .
+
+      - name: Verify six-target delivery contract
+        run: python scripts/validate_generated_delivery.py --project-root . --dist-dir dist --require-current-targets
 
       - name: Verify Chat runtime file parity with main
         run: python scripts/verify_chat_main_parity.py --project-root . --version 0.0.0-ci

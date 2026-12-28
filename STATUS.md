@@ -1,3 +1,13 @@
+# Status – migrering till GPT Byggaren 1.7.1
+
+Föreslagen release: v1.7.0. Sex runtime-mål aktiva; värdmiljöparitet ej verifierad. Plan A–C bevarade. Historiska statusmarkörer nedan är inte aktuell leveransstatus.
+
+Se [utvecklingsplan](docs/development-plan.md) och [maskinläsbar status](project-status.yaml).
+
+---
+
+## Historisk status (före 1.7-migrering)
+
 # Status
 
 - Current plan: Plan C – Multi-runtime distributions
